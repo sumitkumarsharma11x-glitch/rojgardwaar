@@ -161,7 +161,47 @@
       const newChatButton = document.getElementById("newChat");
       const counter = document.getElementById("counter");
       const history = [];
+      let cachedModels = null;
       let busy = false;
+
+      function classifyQuestion(text) {
+        if (/(code|coding|program|javascript|python|html|css|debug|कोड)/i.test(text)) return "coding";
+        if (/(गणित|math|calculate|equation|algebra|geometry|physics|chemistry|solve|हल करो|सिद्ध)/i.test(text)) return "reasoning";
+        if (/(summary|summarize|सारांश|notes|नोट्स|chapter|अध्याय|लंबा दस्तावेज)/i.test(text)) return "long";
+        return "general";
+      }
+
+      function rankModels(models, category) {
+        const priorities = {
+          coding: ["qwen", "deepseek", "nemotron-3.5-super", "gemma-4-31b", "flint"],
+          reasoning: ["deepseek", "qwq", "nemotron-3-ultra", "gemma-4-31b", "ernie"],
+          long: ["nemotron-3-ultra", "gemma-4-31b", "gemma-4-26b", "lfm-3.1"],
+          general: ["nemotron-3.5-lightning", "gemma-4-26b", "ernie", "lfm-3.1", "nemotron-3-ultra"]
+        };
+        const free = models.filter(model => model.id && model.id.endsWith(":free"));
+        const ordered = [];
+        for (const keyword of priorities[category]) {
+          const match = free.find(model =>
+            model.id.toLowerCase().includes(keyword) &&
+            !ordered.some(item => item.id === model.id)
+          );
+          if (match) ordered.push(match);
+        }
+        for (const model of free) {
+          if (!ordered.some(item => item.id === model.id)) ordered.push(model);
+        }
+        return ordered.slice(0, 3);
+      }
+
+      async function getFreeModels() {
+        if (cachedModels) return cachedModels;
+        const response = await fetch(API_BASE + "/models");
+        if (!response.ok) throw new Error("फिलहाल AI मॉडल उपलब्ध नहीं हैं। थोड़ी देर बाद कोशिश करें।");
+        const data = await response.json();
+        cachedModels = Array.isArray(data.models) ? data.models : [];
+        if (!cachedModels.length) throw new Error("अभी कोई मुफ्त AI मॉडल उपलब्ध नहीं है।");
+        return cachedModels;
+      }
 
       document.getElementById("year").textContent = new Date().getFullYear();
 
@@ -228,30 +268,67 @@
         const typing = addTyping();
 
         try {
-          const response = await fetch(API_BASE + "/chat", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ messages: history.slice(-20) })
-          });
+          const category = classifyQuestion(text);
+          const models = await getFreeModels();
+          const candidates = rankModels(models, category);
+          if (!candidates.length) throw new Error("अभी कोई मुफ्त AI मॉडल उपलब्ध नहीं है।");
 
-          let data;
-          try { data = await response.json(); }
-          catch { throw new Error("सर्वर से सही जवाब नहीं मिला। थोड़ी देर बाद फिर कोशिश करें।"); }
+          const conversation = [
+            {
+              role: "system",
+              content: "You are Student AI, a helpful educational assistant. Reply in the language used by the student. Explain concepts clearly and step by step. For school and exam questions, use simple examples. Be accurate and admit uncertainty. Do not invent facts."
+            },
+            ...history.slice(-19)
+          ];
 
-          if (!response.ok) {
-            if (response.status === 429) {
-              throw new Error("अभी मुफ्त AI उपयोग की सीमा पूरी हो गई है। कुछ समय बाद फिर कोशिश करें।");
+          let finalAnswer = "";
+          let lastError = "अभी जवाब नहीं मिल पाया। कृपया दोबारा कोशिश करें।";
+
+          for (const candidate of candidates) {
+            const response = await fetch(API_BASE + "/chat", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({
+                model: candidate.id,
+                messages: conversation
+              })
+            });
+
+            let data;
+            try { data = await response.json(); }
+            catch { data = {}; }
+
+            if (response.ok) {
+              const content = data.choices?.[0]?.message?.content;
+              if (typeof content === "string" && content.trim()) {
+                finalAnswer = content.trim();
+                break;
+              }
+              if (Array.isArray(content)) {
+                finalAnswer = content
+                  .filter(part => part.type === "text" && part.text)
+                  .map(part => part.text)
+                  .join("\n")
+                  .trim();
+                if (finalAnswer) break;
+              }
+              lastError = "AI से खाली जवाब मिला। दूसरे मॉडल से कोशिश की जा रही है।";
+            } else {
+              lastError = response.status === 429
+                ? "पहले AI मॉडल पर अभी सीमा पूरी है। दूसरे उपलब्ध मॉडल से कोशिश की जा रही है।"
+                : (data.error || "पहला AI मॉडल अभी उपलब्ध नहीं है। दूसरे मॉडल से कोशिश की जा रही है।");
             }
-            throw new Error(data.error || "अभी जवाब नहीं मिल पाया। कृपया दोबारा कोशिश करें।");
           }
 
-          if (typeof data.answer !== "string" || !data.answer.trim()) {
-            throw new Error("AI से खाली जवाब मिला। कृपया दोबारा पूछें।");
+          if (!finalAnswer) {
+            throw new Error(lastError.includes("सीमा पूरी")
+              ? "अभी मुफ्त AI उपयोग की सीमा पूरी हो गई है। कुछ समय बाद फिर कोशिश करें।"
+              : "अभी AI सेवा व्यस्त है। कृपया थोड़ी देर बाद फिर कोशिश करें।");
           }
 
-          history.push({ role: "assistant", content: data.answer });
+          history.push({ role: "assistant", content: finalAnswer });
           typing.remove();
-          addMessage("assistant", data.answer);
+          addMessage("assistant", finalAnswer);
         } catch (error) {
           typing.remove();
           addMessage("assistant", error.message || "कनेक्शन में समस्या आई। कृपया फिर कोशिश करें।", true);
@@ -260,7 +337,6 @@
           setBusy(false);
         }
       }
-
       function updateCounter() {
         counter.textContent = input.value.length + " / 12000";
       }
